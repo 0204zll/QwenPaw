@@ -1,0 +1,383 @@
+diff --git a/README.md b/README.md
+index c998807..9e78d61 100644
+--- a/README.md
++++ b/README.md
+@@ -331,6 +331,8 @@ After installation, configure your model in **Console → Settings → Models**,
+ 
+ ## Terminal UI (TUI)
+ 
++For Feishu reconnection and agent-scoped health checks, see the [channel guide](https://qwenpaw.agentscope.io/docs/channels#feishu-lark).
++
+ Prefer to stay in the terminal? Run `qwenpaw` to open a full-screen chat **TUI** that drives the _same_ agent as the Console and the IM Channels — same memory, skills, MCP tools, and sessions — without leaving your keyboard.
+ 
+ ```bash
+diff --git a/README_zh.md b/README_zh.md
+index 25c6c7f..c27da51 100644
+--- a/README_zh.md
++++ b/README_zh.md
+@@ -331,6 +331,8 @@ docker run -p 127.0.0.1:8088:8088 \
+ 
+ ## 终端界面（TUI）
+ 
++飞书自动重连和按智能体查询健康状态的说明见[频道指南](https://qwenpaw.agentscope.io/docs/channels#飞书)。
++
+ 更喜欢待在终端里？运行 `qwenpaw` 即可打开一个全屏聊天 **TUI**，它驱动的是与控制台、IM 频道**完全相同**的智能体 — 同一份记忆、技能、MCP 工具与会话 — 无需离开键盘。
+ 
+ ```bash
+diff --git a/plugins/channel/feishu/qwenpaw_channel_feishu/driver.py b/plugins/channel/feishu/qwenpaw_channel_feishu/driver.py
+index 309f7ee..b4f9df2 100644
+--- a/plugins/channel/feishu/qwenpaw_channel_feishu/driver.py
++++ b/plugins/channel/feishu/qwenpaw_channel_feishu/driver.py
+@@ -149,8 +149,13 @@ class FeishuDriver(SharedResponseDriver):
+             logger.error(
+                 f"Feishu connection supervisor failed ({type(exc).__name__})",
+             )
+-            self._connected = False
+-            await self._context.set_platform_state("failed")
++        finally:
++            if not self._stopping:
++                self._connected = False
++                try:
++                    await self._diagnostic("SUPERVISOR_EXITED")
++                finally:
++                    await self._context.set_platform_state("failed")
+ 
+     async def stop(self):
+         self._stopping = True
+diff --git a/src/qwenpaw/app/channels/isolated_proxy.py b/src/qwenpaw/app/channels/isolated_proxy.py
+index 21d3e2c..418d6a2 100644
+--- a/src/qwenpaw/app/channels/isolated_proxy.py
++++ b/src/qwenpaw/app/channels/isolated_proxy.py
+@@ -636,6 +636,9 @@ class IsolatedChannelProxy(BaseChannel):
+             ),
+         )
+         reason = params["reason_code"]
++        if reason == "SUPERVISOR_EXITED" and self.channel == "feishu":
++            self._record_diagnostic(reason)
++            return
+         if reason not in {
+             "HOST_ADMISSION_EXHAUSTED",
+             "RESPONSE_FINISH_FAILED",
+diff --git a/src/qwenpaw/app/channels/manager.py b/src/qwenpaw/app/channels/manager.py
+index 96b1ad5..8942a6b 100644
+--- a/src/qwenpaw/app/channels/manager.py
++++ b/src/qwenpaw/app/channels/manager.py
+@@ -77,6 +77,8 @@ OnLastDispatch = Optional[Callable[[str, str, str], Awaitable[None]]]
+ _CHANNEL_QUEUE_MAXSIZE = 1000
+ _CHANNEL_START_STOP_TIMEOUT = 3.0
+ _CHANNEL_DRAIN_TIMEOUT = 5.0
++_FEISHU_WATCH_INTERVAL = 10.0
++_FEISHU_OUTAGE_TIMEOUT = 120.0
+ 
+ 
+ @dataclass(frozen=True)
+@@ -688,6 +690,7 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
+         self._defer_channel_start = False
+         self._paused_channels: set[str] = set()
+         self._started_channels: set[int] = set()
++        self._feishu_watchdog: asyncio.Task | None = None
+ 
+         # Track enqueue tasks for graceful shutdown
+         self._enqueue_tasks: set[asyncio.Task] = set()
+@@ -1355,7 +1358,7 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
+                 self._bind_enqueue(channel)
+                 self._reserve_channel_auth(channel)
+                 await channel.start()
+-                self._started_channels.add(id(channel))
++                self._monitor_started_channel(channel)
+                 self._start_contexts.pop(channel, None)
+             except BaseException as exc:
+                 from ...utils.io_utils import run_async_to_completion
+@@ -1376,9 +1379,79 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
+         self._start_task_channels[task] = channel
+         task.add_done_callback(self._forget_start_task)
+         await task
+-        self._started_channels.add(id(channel))
++        self._monitor_started_channel(channel)
+         self._start_contexts.pop(channel, None)
+ 
++    def _monitor_started_channel(self, channel):
++        self._started_channels.add(id(channel))
++        if (
++            isinstance(channel, IsolatedChannelProxy)
++            and channel.channel == "feishu"
++            and (self._feishu_watchdog is None or self._feishu_watchdog.done())
++        ):
++            self._feishu_watchdog = asyncio.create_task(self._watch_feishu())
++
++    def _feishu_outage(self, channel):
++        if (
++            not isinstance(channel, IsolatedChannelProxy)
++            or id(channel) not in self._started_channels
++            or channel.channel in self._paused_channels
++        ):
++            return None
++        health = channel.channel_process.health_snapshot()
++        if health["state"] != "ready":
++            return None
++        if channel._last_diagnostic == "SUPERVISOR_EXITED":
++            return "SUPERVISOR_EXITED"
++        if health["platform_state"] in {
++            "connecting",
++            "disconnected",
++            "failed",
++        }:
++            return health["platform_state"]
++        return None
++
++    async def _watch_feishu(self):
++        """Recover a stalled transport through the ordinary ownership handoff."""
++        from ...utils.io_utils import run_async_to_completion
++
++        loop = asyncio.get_running_loop()
++        owner = None
++        since = None
++        while not self._stopping:
++            await asyncio.sleep(_FEISHU_WATCH_INTERVAL)
++            channel = self._find_channel("feishu")
++            if channel is None or self._stopping:
++                return
++            outage = self._feishu_outage(channel)
++            if channel is not owner or outage is None:
++                since = None
++                owner = channel
++            if outage is None:
++                continue
++            now = loop.time()
++            if since is None:
++                since = now
++            if (
++                outage != "SUPERVISOR_EXITED"
++                and now - since < _FEISHU_OUTAGE_TIMEOUT
++            ):
++                continue
++            try:
++                logger.warning(f"Restarting stalled Feishu worker: {outage}")
++                await run_async_to_completion(
++                    self.replace_channel(
++                        "feishu",
++                        self._channel_restart_config(),
++                        recover_reaped=True,
++                        unhealthy_owner=channel,
++                    ),
++                )
++            except Exception:
++                logger.exception("Failed to recover Feishu worker")
++                await asyncio.sleep(_FEISHU_OUTAGE_TIMEOUT)
++            since = None
++
+     def _forget_start_task(self, task: asyncio.Task) -> None:
+         self._start_tasks.discard(task)
+         self._start_task_channels.pop(task, None)
+@@ -1458,6 +1531,8 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
+         for channel in self.channels:
+             if channel.channel not in self._failed_channels:
+                 self._bind_enqueue(channel)
++                if id(channel) in self._started_channels:
++                    self._monitor_started_channel(channel)
+ 
+     async def _prepare_channel_stop(self, channel):
+         """Retain owners whose preparation failed or cannot be resumed."""
+@@ -1541,6 +1616,10 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
+         from ...plugins.lifecycle import QuiescenceError
+ 
+         self._stopping = True
++        if self._feishu_watchdog is not None:
++            self._feishu_watchdog.cancel()
++            await asyncio.gather(self._feishu_watchdog, return_exceptions=True)
++            self._feishu_watchdog = None
+         unowned: set[asyncio.Task] = (
+             self._start_tasks - self._start_task_channels.keys()
+         )
+@@ -1994,17 +2073,20 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
+                 "detail": str(exc),
+             }
+ 
++    def _channel_restart_config(self):
++        from ...config.config import load_agent_config
++
++        if self._workspace is not None:
++            return load_agent_config(self._workspace.agent_id)
++        if self._workspace_config is None:
++            raise RuntimeError("Cannot restart channel: workspace not set")
++        return self._workspace_config
++
+     async def restart_channel(self, channel_name: str) -> Dict[str, Any]:
+         """Replace the current generation through the workspace factory."""
+         if self._find_channel(channel_name) is None:
+             raise KeyError(f"Channel not found: {channel_name}")
+-        from ...config.config import load_agent_config
+-
+-        config = self._workspace_config
+-        if self._workspace is None and config is None:
+-            raise RuntimeError("Cannot restart channel: workspace not set")
+-        if self._workspace is not None:
+-            config = load_agent_config(self._workspace.agent_id)
++        config = self._channel_restart_config()
+         logger.info(f"Restarting channel {channel_name}")
+         await self.replace_channel(channel_name, config, recover_reaped=True)
+         logger.info(f"Channel {channel_name} restarted")
+@@ -2057,6 +2139,7 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
+         workspace_config=None,
+         *,
+         recover_reaped: bool = False,
++        unhealthy_owner=None,
+     ) -> None:
+         """Drain and stop the old owner before constructing its successor."""
+         from ...plugins.lifecycle import QuiescenceError
+@@ -2084,6 +2167,10 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
+             if self._stopping:
+                 raise RuntimeError("CHANNEL_STOPPING")
+             old = self._find_channel(key)
++            if unhealthy_owner is not None and (
++                old is not unhealthy_owner or self._feishu_outage(old) is None
++            ):
++                return
+             if old is not None and self._pending_channel_starts(old):
+                 raise RuntimeError(f"Channel '{key}' is still starting")
+             if old is not None:
+diff --git a/src/qwenpaw/app/routers/config.py b/src/qwenpaw/app/routers/config.py
+index 4b20c1f..26d8187 100644
+--- a/src/qwenpaw/app/routers/config.py
++++ b/src/qwenpaw/app/routers/config.py
+@@ -477,8 +477,8 @@ async def get_channel_health(
+         raise HTTPException(
+             status_code=404,
+             detail=(
+-                f"Channel '{channel_name}' is not running."
+-                " It may be disabled or not configured."
++                f"Channel '{channel_name}' is not running for the selected agent. "
++                "For another workspace, specify its agent with X-Agent-Id."
+             ),
+         ) from exc
+ 
+diff --git a/tests/unit/channels/test_feishu.py b/tests/unit/channels/test_feishu.py
+index 602f5ff..10b6aba 100644
+--- a/tests/unit/channels/test_feishu.py
++++ b/tests/unit/channels/test_feishu.py
+@@ -983,3 +983,99 @@ async def test_build_interactive_content_chunks_accepts_plain_markdown():
+     assert utils.build_interactive_content_chunks(text) == [
+         utils.build_interactive_content(text),
+     ]
++
++
++@pytest.mark.asyncio
++async def test_unexpected_supervisor_exit_is_reported():
++    from unittest.mock import AsyncMock
++
++    driver = module("feishu").FeishuDriver()
++    driver._stopping = False
++    driver._platform = NS(
++        wait_disconnected=AsyncMock(side_effect=RuntimeError("socket wait")),
++    )
++    driver._context = NS(set_platform_state=AsyncMock())
++    driver._diagnostic = AsyncMock()
++
++    await driver._supervise()
++
++    driver._diagnostic.assert_awaited_once_with("SUPERVISOR_EXITED")
++    driver._context.set_platform_state.assert_awaited_once_with("failed")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("reason", ["disconnected", "SUPERVISOR_EXITED"])
++async def test_host_recovers_only_the_current_unhealthy_feishu_worker(
++    monkeypatch,
++    reason,
++):
++    from unittest.mock import AsyncMock, Mock
++    from qwenpaw.app.channels import manager as channel_manager
++    from qwenpaw.app.channels.isolated_proxy import IsolatedChannelProxy
++
++    owner = Mock(spec=IsolatedChannelProxy)
++    owner.channel = "feishu"
++    owner._last_diagnostic = None if reason == "disconnected" else reason
++    owner.channel_process = Mock()
++    owner.channel_process.health_snapshot.return_value = {
++        "state": "ready",
++        "platform_state": "disconnected",
++    }
++    manager = channel_manager.ChannelManager([owner])
++    manager._workspace_config = object()
++    manager._started_channels.add(id(owner))
++
++    async def replace(*_args, **_kwargs):
++        manager.channels.clear()
++
++    manager.replace_channel = AsyncMock(side_effect=replace)
++    monkeypatch.setattr(channel_manager, "_FEISHU_WATCH_INTERVAL", 0)
++    monkeypatch.setattr(
++        channel_manager,
++        "_FEISHU_OUTAGE_TIMEOUT",
++        0 if reason == "disconnected" else 120,
++    )
++
++    await asyncio.wait_for(manager._watch_feishu(), timeout=1)
++
++    manager.replace_channel.assert_awaited_once_with(
++        "feishu",
++        manager._workspace_config,
++        recover_reaped=True,
++        unhealthy_owner=owner,
++    )
++    # A fresh connection or an explicit stop invalidates the pending restart.
++    manager.channels.append(owner)
++    manager._stop_one_unlocked = AsyncMock()
++    owner._last_diagnostic = None
++    owner.channel_process.health_snapshot.return_value[
++        "platform_state"
++    ] = "connected"
++    await channel_manager.ChannelManager.replace_channel(
++        manager,
++        "feishu",
++        unhealthy_owner=owner,
++    )
++    manager._paused_channels.add("feishu")
++    owner.channel_process.health_snapshot.return_value[
++        "platform_state"
++    ] = "disconnected"
++    await channel_manager.ChannelManager.replace_channel(
++        manager,
++        "feishu",
++        unhealthy_owner=owner,
++    )
++    manager._stop_one_unlocked.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_missing_channel_health_explains_agent_scope():
++    from unittest.mock import AsyncMock
++    from fastapi import HTTPException
++    from qwenpaw.app.routers.config import get_channel_health
++
++    manager = NS(get_channel_health=AsyncMock(side_effect=KeyError("feishu")))
++    with pytest.raises(HTTPException) as error:
++        await get_channel_health("feishu", channel_manager=manager)
++    assert error.value.status_code == 404
++    assert "X-Agent-Id" in error.value.detail
+diff --git a/website/public/docs/channels.en.md b/website/public/docs/channels.en.md
+index bd3da04..2814851 100644
+--- a/website/public/docs/channels.en.md
++++ b/website/public/docs/channels.en.md
+@@ -136,6 +136,8 @@ Step-by-step:
+ 
+ ## Feishu (Lark)
+ 
++The host replaces the Feishu worker if its connection supervisor exits or it stays offline for two minutes. Short disconnects use the usual reconnect backoff. For multi-agent deployments, send the workspace’s agent ID in the `X-Agent-Id` header when querying channel health.
++
+ The Feishu channel receives messages via **WebSocket long connection** (no public IP or webhook). Sending uses the Feishu Open API. It supports text, image, and file in both directions. For group chats, `chat_id` and `message_id` are included in the request message metadata for downstream deduplication and context.
+ 
+ ### Create a Feishu app and get credentials
+diff --git a/website/public/docs/channels.zh.md b/website/public/docs/channels.zh.md
+index cc8d909..696473a 100644
+--- a/website/public/docs/channels.zh.md
++++ b/website/public/docs/channels.zh.md
+@@ -131,6 +131,8 @@
+ 
+ ## 飞书
+ 
++飞书连接监督任务异常退出，或通道持续离线两分钟时，宿主会重建该工作进程。短暂断连仍由通道按退避策略重试。多智能体部署查询通道健康状态时，请用 `X-Agent-Id` 请求头指定工作区所属的智能体。
++
+ 飞书频道通过 **WebSocket 长连接** 接收消息，无需公网 IP 或 webhook；发送走飞书开放平台 Open API。支持文本、图片、文件收发；群聊场景下会将 `chat_id`、`message_id` 放入请求消息的 metadata，便于下游去重与群上下文识别。
+ 
+ ### 创建飞书应用并获取凭证

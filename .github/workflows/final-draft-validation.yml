@@ -1,0 +1,119 @@
+name: Final draft validation
+on:
+  push:
+    branches: [ci/final-review-20261202]
+permissions:
+  contents: read
+env:
+  QWENPAW_INTEGRATION_HTTP_TIMEOUT: '180'
+  OPENBLAS_NUM_THREADS: '1'
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  NUMEXPR_NUM_THREADS: '1'
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    outputs:
+      python: ${{ steps.python.outputs.python-version }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: validation, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          ref: c70d81770db447efb45c410315fdca585534a559
+          path: source
+          persist-credentials: false
+      - id: python
+        uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: bash validation/install.sh
+      - name: Verify actual namespace and startup regressions on the upstream base
+        working-directory: source
+        run: |
+          python -m pytest -q --tb=short \
+            tests/unit/hub/test_process_isolation.py::test_linux_runtime_filesystem_is_shared_and_persistent \
+            tests/unit/app/test_multi_agent_manager_startup.py::test_custom_startup_concurrency_parsing \
+            tests/unit/app/test_shutdown_lifecycle.py::test_shutdown_deadline_tracks_completion
+          python -m pip list --format=freeze --exclude qwenpaw > "$GITHUB_WORKSPACE/constraints.txt"
+      - uses: actions/upload-artifact@v4
+        with: {name: dependency-versions, path: constraints.txt, retention-days: 7}
+  review:
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    name: Validate ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - {name: upstream-base, repo: 0204zll/QwenPaw, ref: 'c70d81770db447efb45c410315fdca585534a559', tree: '7513b28c4ca7e4a8ef21f47fdc5251b878e82902'}
+          - {name: upstream-main, repo: agentscope-ai/QwenPaw, ref: '6eea07b32efa766570716ac7dbea8dcb8cd2c182', tree: 'c5b8e51d98e9d8801f0eea5e2590a3fb083da266'}
+          - {name: PR-9007, repo: 0204zll/QwenPaw, ref: '5329baa7cada75dc1a92e6cf7dcbf184a81f3d88', tree: '71dc7c07e2ee56bfdadfb0cb1b882e27474de791'}
+          - {name: PR-9008, repo: 0204zll/QwenPaw, ref: '69e09df7f5556d177185368c91111a7c3f1010e7', tree: 'a26cc07c4d472a647fbee47c53f1fe576b3e0aaa'}
+          - {name: PR-9009, repo: 0204zll/QwenPaw, ref: '2a8efdce66704a1d54550bf7d9ca61dcc5170de4', tree: '92a9f18a14eea3b0a75446fb84691a215397c42a'}
+          - {name: PR-9010, repo: 0204zll/QwenPaw, ref: 'd378a168c4db32c030e16d3db304bd25003960d8', tree: '21fd2a61befe81d9f34be258b2cf3adde0691f63'}
+          - {name: PR-9011, repo: 0204zll/QwenPaw, ref: '175eeed302dc55ec8504f7592cd0a456e6fa20d6', tree: '6759cfca99ea11ed6c9134e2437dab2555cb8e38'}
+          - {name: PR-9012, repo: 0204zll/QwenPaw, ref: 'fbbb3feec3feb8ad337ad9d46c35cd5d54e2946f', tree: '4c455a9c1e97a15d5a938c9cc84aa0f3ae47630c'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: validation, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the commit and its complete source tree
+        working-directory: source
+        env:
+          EXPECTED_SHA: ${{ matrix.ref }}
+          EXPECTED_TREE: ${{ matrix.tree }}
+        run: |
+          git show -s --format='%H %T'
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+      - uses: actions/setup-python@v5
+        with: {python-version: '${{ needs.preflight.outputs.python }}'}
+      - uses: actions/setup-node@v4
+        with: {node-version-file: source/.nvmrc}
+      - uses: actions/download-artifact@v4
+        with: {name: dependency-versions, path: constraints}
+      - id: environment
+        run: bash validation/install.sh "$GITHUB_WORKSPACE/constraints/constraints.txt"
+      - name: Run all repository hooks
+        working-directory: source
+        run: |
+          pre-commit install
+          pre-commit run --all-files |& tee "$RUNNER_TEMP/hooks.log"
+      - name: Prepare browser and Console assets
+        id: assets
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        working-directory: source
+        run: |
+          python -m playwright install --with-deps chromium
+          cd console
+          npm ci --no-audit --no-fund
+          npm run build
+          mkdir -p ../src/qwenpaw/console
+          cp -a dist/. ../src/qwenpaw/console/
+      - name: Run the full pytest collection
+        if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
+        working-directory: source
+        run: |
+          set -o pipefail
+          python -m pytest -q --tb=short -x |& tee "$RUNNER_TEMP/pytest.log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: results-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/hooks.log
+            ${{ runner.temp }}/pytest.log
+          if-no-files-found: ignore
+          retention-days: 7
+defaults:
+  run:
+    shell: bash

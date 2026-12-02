@@ -1,0 +1,994 @@
+diff --git a/README.md b/README.md
+index 357ead4..45f1708 100644
+--- a/README.md
++++ b/README.md
+@@ -404,7 +404,7 @@ See [Security](https://qwenpaw.agentscope.io/docs/security) for details.
+ | [Persona](https://qwenpaw.agentscope.io/docs/persona)                   | Agent personality customization (SOUL / PROFILE)  |
+ | [Memory](https://qwenpaw.agentscope.io/docs/memory)                     | Self-evolving personal knowledge base built on local, editable, searchable, and linked Markdown memory, powered by [ReMe](https://github.com/agentscope-ai/ReMe) |
+ | [ReMe Documentation](https://docs.agentscope.io/reme/latest/en/overview) | Official ReMe overview and documentation          |
+-| [Memory-Evolving & Proactive](https://qwenpaw.agentscope.io/docs/memory-evolving-and-proactive) | Agent memory evolution, hourly Dream schedules and proactive interaction |
++| [Memory-Evolving & Proactive](https://qwenpaw.agentscope.io/docs/memory-evolving-and-proactive) | Agent memory evolution, Dream schedules and startup catch-up and proactive interaction |
+ | [Context](https://qwenpaw.agentscope.io/docs/context)                   | Scroll-based context management                  |
+ | [Magic commands](https://qwenpaw.agentscope.io/docs/commands)           | Control conversation state without waiting for the AI |
+ | [Heartbeat](https://qwenpaw.agentscope.io/docs/heartbeat)                | Scheduled check-in and digest                    |
+diff --git a/README_zh.md b/README_zh.md
+index b8e493a..9d99fdf 100644
+--- a/README_zh.md
++++ b/README_zh.md
+@@ -404,7 +404,7 @@ QwenPaw 内置五层核心安全防护：
+ | [Persona](https://qwenpaw.agentscope.io/docs/persona)                | 智能体人格定制（SOUL / PROFILE）                 |
+ | [记忆](https://qwenpaw.agentscope.io/docs/memory)                    | 基于本地、可编辑、可检索且相互链接的 Markdown 记忆构建自进化个人知识库，由 [ReMe](https://github.com/agentscope-ai/ReMe) 驱动 |
+ | [ReMe 文档](https://docs.agentscope.io/reme/latest/zh/overview)      | ReMe 官方概览与文档                              |
+-| [记忆进化与主动交互](https://qwenpaw.agentscope.io/docs/memory-evolving-and-proactive) | 智能体记忆进化、每小时 Dream 调度与主动交互 |
++| [记忆进化与主动交互](https://qwenpaw.agentscope.io/docs/memory-evolving-and-proactive) | 智能体记忆进化、Dream 调度与启动补跑与主动交互 |
+ | [上下文](https://qwenpaw.agentscope.io/docs/context)                 | 基于滚动的上下文管理                             |
+ | [魔法命令](https://qwenpaw.agentscope.io/docs/commands)              | 无需等待 AI 理解即可控制对话状态                 |
+ | [心跳](https://qwenpaw.agentscope.io/docs/heartbeat)                 | 定时自检与摘要                                   |
+diff --git a/console/src/api/modules/agents.ts b/console/src/api/modules/agents.ts
+index 691523c..b3be1f2 100644
+--- a/console/src/api/modules/agents.ts
++++ b/console/src/api/modules/agents.ts
+@@ -50,6 +50,7 @@ export interface ReMeMemoryStatusResponse {
+     reindexing: boolean;
+     embedding_reindex_required: boolean;
+     embedding_reindex_undo_available: boolean;
++    last_dream_success_at?: string | null;
+   };
+ }
+ 
+diff --git a/console/src/components/interaction/SchedulePicker.test.tsx b/console/src/components/interaction/SchedulePicker.test.tsx
+index 2a6cc24..7a96273 100644
+--- a/console/src/components/interaction/SchedulePicker.test.tsx
++++ b/console/src/components/interaction/SchedulePicker.test.tsx
+@@ -29,11 +29,32 @@ describe("SchedulePicker", () => {
+     expect(screen.getByText("59 * * * *", { selector: "code" })).toBeVisible();
+     expect(onChange).not.toHaveBeenCalled();
+ 
+-    fireEvent.click(screen.getByRole("button", { name: "common.decrease" }));
++    fireEvent.change(
++      screen.getByRole("spinbutton", { name: "cronJobs.cronMinuteOfHour" }),
++      { target: { value: "58" } },
++    );
+ 
+     expect(onChange).toHaveBeenCalledWith("58 * * * *");
+   });
+ 
++  it("edits the interval and minute of a stepped hourly expression", () => {
++    const onChange = vi.fn();
++    render(<SchedulePicker value="17 */6 * * *" onChange={onChange} />);
++    const interval = screen.getByRole("spinbutton", {
++      name: "cronJobs.cronHourInterval",
++    });
++    expect(interval).toHaveValue("6");
++    fireEvent.change(interval, { target: { value: "3" } });
++    expect(onChange).toHaveBeenCalledWith("17 */3 * * *");
++    fireEvent.change(
++      screen.getByRole("spinbutton", { name: "cronJobs.cronMinuteOfHour" }),
++      {
++        target: { value: "18" },
++      },
++    );
++    expect(onChange).toHaveBeenLastCalledWith("18 */6 * * *");
++  });
++
+   it("preserves advanced expressions until the user explicitly changes the schedule", () => {
+     const onChange = vi.fn();
+     render(<SchedulePicker value="0 9 * * 0" onChange={onChange} />);
+diff --git a/console/src/components/interaction/SchedulePicker.tsx b/console/src/components/interaction/SchedulePicker.tsx
+index 63842e7..a2d97b4 100644
+--- a/console/src/components/interaction/SchedulePicker.tsx
++++ b/console/src/components/interaction/SchedulePicker.tsx
+@@ -41,6 +41,8 @@ export function SchedulePicker({
+       : parsed?.minutes ?? DEFAULT_TIME;
+   const days = parsed && parsed.mode !== "hourly" ? parsed.days : [];
+   const mode = editingCustom ? "custom" : parsed?.mode ?? "custom";
++  const hours = parsed?.mode === "hourly" ? parsed.hours : 1;
++  const hourlyIntervalId = `${surfaceId}-hourly-interval`;
+   const hourlyMinuteId = `${surfaceId}-hourly-minute`;
+   const weekday = new Intl.DateTimeFormat(
+     i18n.resolvedLanguage || i18n.language,
+@@ -86,6 +88,27 @@ export function SchedulePicker({
+           />
+         ) : mode === "hourly" ? (
+           <div className={styles.hourly}>
++            <label htmlFor={hourlyIntervalId}>
++              {t("cronJobs.cronHourInterval")}
++            </label>
++            <NumberStepper
++              id={hourlyIntervalId}
++              value={hours}
++              min={1}
++              max={23}
++              precision={0}
++              disabled={disabled}
++              onChange={(next) => {
++                if (
++                  next != null &&
++                  Number.isInteger(next) &&
++                  next >= 1 &&
++                  next <= 23
++                ) {
++                  onChange?.(writeHourlySchedule(minutes % 60, next));
++                }
++              }}
++            />
+             <label htmlFor={hourlyMinuteId}>
+               {t("cronJobs.cronMinuteOfHour")}
+             </label>
+@@ -103,7 +126,7 @@ export function SchedulePicker({
+                   minute >= 0 &&
+                   minute <= 59
+                 ) {
+-                  onChange?.(writeHourlySchedule(minute));
++                  onChange?.(writeHourlySchedule(minute, hours));
+                 }
+               }}
+             />
+diff --git a/console/src/components/interaction/scheduleValue.test.ts b/console/src/components/interaction/scheduleValue.test.ts
+index 86e2b41..b10f268 100644
+--- a/console/src/components/interaction/scheduleValue.test.ts
++++ b/console/src/components/interaction/scheduleValue.test.ts
+@@ -25,14 +25,20 @@ describe("memory schedule representation", () => {
+     (minute) => {
+       const cron = writeHourlySchedule(minute);
+       expect(cron).toBe(`${minute} * * * *`);
+-      expect(readSchedule(cron)).toEqual({ mode: "hourly", minute });
++      expect(readSchedule(cron)).toEqual({ mode: "hourly", minute, hours: 1 });
+     },
+   );
++  it.each([2, 6, 23])("round trips a stepped hour field (%i)", (hours) => {
++    const cron = writeHourlySchedule(37, hours);
++    expect(cron).toBe(`37 */${hours} * * *`);
++    expect(readSchedule(cron)).toEqual({ mode: "hourly", minute: 37, hours });
++  });
+   it("leaves complex and numeric-weekday schedules in advanced mode without reinterpreting them", () => {
+     for (const value of [
+       "0 9 * * 0",
+       "*/15 * * * *",
+-      "0 */6 * * *",
++      "0 */0 * * *",
++      "0 */24 * * *",
+       "0 * * * mon",
+       "60 * * * *",
+       "0 9 * * mon-fri",
+diff --git a/console/src/components/interaction/scheduleValue.ts b/console/src/components/interaction/scheduleValue.ts
+index ab0b7c2..67ec766 100644
+--- a/console/src/components/interaction/scheduleValue.ts
++++ b/console/src/components/interaction/scheduleValue.ts
+@@ -1,19 +1,23 @@
+ const days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+ 
+ type PresetSchedule =
+-  | { mode: "hourly"; minute: number }
++  | { mode: "hourly"; minute: number; hours: number }
+   | { mode: "daily" | "weekly"; minutes: number; days: string[] };
+ 
+ export function readSchedule(value: string): PresetSchedule | null {
+-  const match = /^(\d{1,2})\s+(\d{1,2}|\*)\s+\*\s+\*\s+(\*|[a-z,]+)$/.exec(
+-    value.trim(),
+-  );
++  const match =
++    /^(\d{1,2})\s+(\d{1,2}|\*(?:\/\d{1,2})?)\s+\*\s+\*\s+(\*|[a-z,]+)$/.exec(
++      value.trim(),
++    );
+   if (!match) return null;
+   const [, minuteField, hour, weekday] = match;
+   const minute = Number(minuteField);
+   if (minute > 59) return null;
+-  if (hour === "*") {
+-    return weekday === "*" ? { mode: "hourly", minute } : null;
++  if (hour.startsWith("*")) {
++    const hours = hour === "*" ? 1 : Number(hour.slice(2));
++    return weekday === "*" && hours >= 1 && hours <= 23
++      ? { mode: "hourly", minute, hours }
++      : null;
+   }
+   if (Number(hour) > 23) return null;
+   const selected = weekday === "*" ? [] : weekday.split(",");
+@@ -25,8 +29,9 @@ export function readSchedule(value: string): PresetSchedule | null {
+   };
+ }
+ 
+-export function writeHourlySchedule(minute: number) {
+-  return `${minute} * * * *`;
++export function writeHourlySchedule(minute: number, hours = 1) {
++  const hour = hours === 1 ? "*" : `*/${hours}`;
++  return `${minute} ${hour} * * *`;
+ }
+ 
+ export function writeSchedule(minutes: number, selected: string[]) {
+diff --git a/console/src/locales/en.json b/console/src/locales/en.json
+index 2c74bcc..6a7509f 100644
+--- a/console/src/locales/en.json
++++ b/console/src/locales/en.json
+@@ -1902,10 +1902,11 @@
+     "scheduleTimezone": "Timezone",
+     "cronType": "Frequency",
+     "cronTypeHourly": "Hourly",
++    "cronHourInterval": "Hours between runs",
+     "cronMinuteOfHour": "Minute of each hour",
+     "cronTypeDaily": "Daily",
+     "cronTypeWeekly": "Weekly",
+-    "cronTypeCustom": "Custom",
++    "cronTypeCustom": "Custom (cron)",
+     "cronTime": "Time",
+     "cronDaysOfWeek": "Days of Week",
+     "cronDayMon": "Monday",
+@@ -3926,6 +3927,8 @@
+     "memoryNotifyTitle": "Inbox notifications",
+     "memoryNotifyDescription": "Notify the inbox only when auto-memory creates or updates notes, or the job fails",
+     "dailyPaperNotifyDescription": "Send Daily Paper results to the inbox",
++    "lastDreamSuccess": "Last successful Dream run",
++    "noDreamSuccess": "No run recorded",
+     "autoDreamNotifyDescription": "Notify the inbox only when memory organization changes something or the job fails",
+     "memoryOrganizeSectionTitle": "Memory organization",
+     "memoryOrganizeSectionDescription": "Periodically summarize, merge, and improve existing long-term memories",
+diff --git a/console/src/locales/id.json b/console/src/locales/id.json
+index b8e10ec..c32c699 100644
+--- a/console/src/locales/id.json
++++ b/console/src/locales/id.json
+@@ -2461,10 +2461,11 @@
+     "scheduleTimezone": "Zona Waktu",
+     "cronType": "Frekuensi",
+     "cronTypeHourly": "Per jam",
++    "cronHourInterval": "Interval dalam jam",
+     "cronMinuteOfHour": "Menit pada setiap jam",
+     "cronTypeDaily": "Harian",
+     "cronTypeWeekly": "Mingguan",
+-    "cronTypeCustom": "Kustom",
++    "cronTypeCustom": "Kustom (cron)",
+     "cronTime": "Waktu",
+     "cronDaysOfWeek": "Hari dalam Minggu",
+     "cronDayMon": "Senin",
+@@ -4341,6 +4342,8 @@
+     "openDirectory": "Buka {{name}}"
+   },
+   "agentConfig": {
++    "lastDreamSuccess": "Dream terakhir yang berhasil",
++    "noDreamSuccess": "Belum ada catatan",
+     "title": "Konfigurasi",
+     "projectDirectoryTitle": "Workspace Agent bawaan",
+     "projectDirectoryDescription": "Workspace Agent bawaan untuk file dan perintah.",
+diff --git a/console/src/locales/ja.json b/console/src/locales/ja.json
+index 864bc51..c7ffc81 100644
+--- a/console/src/locales/ja.json
++++ b/console/src/locales/ja.json
+@@ -1149,10 +1149,11 @@
+     "scheduleTimezone": "タイムゾーン",
+     "cronType": "頻度",
+     "cronTypeHourly": "毎時",
++    "cronHourInterval": "実行間隔（時間）",
+     "cronMinuteOfHour": "毎時の実行分",
+     "cronTypeDaily": "毎日",
+     "cronTypeWeekly": "毎週",
+-    "cronTypeCustom": "カスタム",
++    "cronTypeCustom": "カスタム（cron 式）",
+     "cronTime": "時刻",
+     "cronDaysOfWeek": "曜日",
+     "cronDayMon": "月曜日",
+@@ -2426,6 +2427,8 @@
+     "openDirectory": "{{name}} を開く"
+   },
+   "agentConfig": {
++    "lastDreamSuccess": "最後に成功した Dream",
++    "noDreamSuccess": "記録なし",
+     "title": "設定",
+     "projectDirectoryTitle": "既定の Agent ワークスペース",
+     "projectDirectoryDescription": "ファイルとコマンドで使用する既定の Agent ワークスペースです。",
+diff --git a/console/src/locales/pt-BR.json b/console/src/locales/pt-BR.json
+index 1ddc5a8..01367a1 100644
+--- a/console/src/locales/pt-BR.json
++++ b/console/src/locales/pt-BR.json
+@@ -1411,10 +1411,11 @@
+     "scheduleTimezone": "Fuso horário",
+     "cronType": "Frequência",
+     "cronTypeHourly": "A cada hora",
++    "cronHourInterval": "Intervalo em horas",
+     "cronMinuteOfHour": "Minuto de cada hora",
+     "cronTypeDaily": "Diário",
+     "cronTypeWeekly": "Semanal",
+-    "cronTypeCustom": "Personalizado",
++    "cronTypeCustom": "Personalizado (cron)",
+     "cronTime": "Horário",
+     "cronDaysOfWeek": "Dias da semana",
+     "cronDayMon": "Segunda-feira",
+@@ -2695,6 +2696,8 @@
+     "openDirectory": "Abrir {{name}}"
+   },
+   "agentConfig": {
++    "lastDreamSuccess": "Última execução bem-sucedida do Dream",
++    "noDreamSuccess": "Nenhum registro",
+     "title": "Configuracao",
+     "projectDirectoryTitle": "Workspace padrão do Agent",
+     "projectDirectoryDescription": "Workspace padrão do Agent usado para arquivos e comandos.",
+diff --git a/console/src/locales/ru.json b/console/src/locales/ru.json
+index 9e54a69..8a51b82 100644
+--- a/console/src/locales/ru.json
++++ b/console/src/locales/ru.json
+@@ -1151,10 +1151,11 @@
+     "scheduleTimezone": "Часовой пояс",
+     "cronType": "Частота",
+     "cronTypeHourly": "Каждый час",
++    "cronHourInterval": "Интервал в часах",
+     "cronMinuteOfHour": "Минута каждого часа",
+     "cronTypeDaily": "Ежедневно",
+     "cronTypeWeekly": "Еженедельно",
+-    "cronTypeCustom": "Пользовательский",
++    "cronTypeCustom": "Своё выражение cron",
+     "cronTime": "Время",
+     "cronDaysOfWeek": "Дни недели",
+     "cronDayMon": "Понедельник",
+@@ -2443,6 +2444,8 @@
+     "openDirectory": "Открыть {{name}}"
+   },
+   "agentConfig": {
++    "lastDreamSuccess": "Последний успешный запуск Dream",
++    "noDreamSuccess": "Записей нет",
+     "title": "Конфигурация",
+     "projectDirectoryTitle": "Рабочее пространство Agent по умолчанию",
+     "projectDirectoryDescription": "Рабочее пространство Agent по умолчанию для файлов и команд.",
+diff --git a/console/src/locales/vi.json b/console/src/locales/vi.json
+index 0f07078..80c7cdf 100644
+--- a/console/src/locales/vi.json
++++ b/console/src/locales/vi.json
+@@ -2590,6 +2590,8 @@
+     "openDirectory": "Mở {{name}}"
+   },
+   "agentConfig": {
++    "lastDreamSuccess": "Lần chạy Dream thành công gần nhất",
++    "noDreamSuccess": "Chưa có bản ghi",
+     "title": "Cấu hình",
+     "projectDirectoryTitle": "Workspace Agent mặc định",
+     "projectDirectoryDescription": "Workspace Agent mặc định dùng cho tệp và lệnh.",
+@@ -3705,10 +3707,11 @@
+     "scheduleTimezone": "Múi giờ",
+     "cronType": "Tần suất",
+     "cronTypeHourly": "Hằng giờ",
++    "cronHourInterval": "Khoảng cách giữa các lần chạy (giờ)",
+     "cronMinuteOfHour": "Phút chạy trong mỗi giờ",
+     "cronTypeDaily": "Hằng ngày",
+     "cronTypeWeekly": "Hằng tuần",
+-    "cronTypeCustom": "Tùy chỉnh",
++    "cronTypeCustom": "Tùy chỉnh (cron)",
+     "cronTime": "Thời gian",
+     "cronDaysOfWeek": "Ngày trong tuần",
+     "cronDayMon": "Thứ Hai",
+diff --git a/console/src/locales/zh.json b/console/src/locales/zh.json
+index 82300c9..020a133 100644
+--- a/console/src/locales/zh.json
++++ b/console/src/locales/zh.json
+@@ -1714,10 +1714,11 @@
+     "scheduleTimezone": "时区",
+     "cronType": "频率类型",
+     "cronTypeHourly": "每小时",
++    "cronHourInterval": "每隔几小时",
+     "cronMinuteOfHour": "每小时的第几分钟",
+     "cronTypeDaily": "每天",
+     "cronTypeWeekly": "每周",
+-    "cronTypeCustom": "自定义",
++    "cronTypeCustom": "自定义（cron 表达式）",
+     "cronTime": "执行时间",
+     "cronDaysOfWeek": "星期",
+     "cronDayMon": "周一",
+@@ -3756,6 +3757,8 @@
+     "memoryNotifyTitle": "收件箱通知",
+     "memoryNotifyDescription": "仅在自动记忆生成或更新笔记、或任务失败时发送到收件箱",
+     "dailyPaperNotifyDescription": "每日论文生成后发送到收件箱",
++    "lastDreamSuccess": "最近一次成功的 Dream",
++    "noDreamSuccess": "暂无记录",
+     "autoDreamNotifyDescription": "仅在记忆整理有变化或任务失败时发送到收件箱",
+     "memoryOrganizeSectionTitle": "记忆整理",
+     "memoryOrganizeSectionDescription": "定期归纳、合并并优化已有长期记忆",
+diff --git a/console/src/pages/Agent/Config/components/ReMeLightMemoryCard.test.tsx b/console/src/pages/Agent/Config/components/ReMeLightMemoryCard.test.tsx
+index 86c26c3..cbed91c 100644
+--- a/console/src/pages/Agent/Config/components/ReMeLightMemoryCard.test.tsx
++++ b/console/src/pages/Agent/Config/components/ReMeLightMemoryCard.test.tsx
+@@ -1759,6 +1759,23 @@ describe("reranker validation", () => {
+ });
+ 
+ describe("Auto-Dream scheduling", () => {
++  it("shows the last successful Dream from the agent runtime", async () => {
++    const timestamp = "2026-07-11T09:30:00Z";
++    vi.spyOn(agentsApi, "getMemoryRuntimeStatus").mockResolvedValue({
++      ...memoryStatus.runtime,
++      last_dream_success_at: timestamp,
++    });
++    vi.spyOn(agentsApi, "getMemoryStatus").mockResolvedValue(memoryStatus);
++    useAgentStore.setState({ selectedAgent: "bot" });
++    const { container } = renderWithProviders(<MemoryForm withRuntimeStatus />);
++    await waitFor(() =>
++      expect(container.querySelector("time[datetime]")).toHaveAttribute(
++        "datetime",
++        timestamp,
++      ),
++    );
++  });
++
+   it("writes the hourly preset and its minute to the Dream cron field", () => {
+     const onValuesChange = vi.fn();
+     renderWithProviders(<MemoryForm onValuesChange={onValuesChange} />);
+@@ -1778,7 +1795,10 @@ describe("Auto-Dream scheduling", () => {
+     fireEvent.click(
+       panel.getByRole("radio", { name: "cronJobs.cronTypeHourly" }),
+     );
+-    fireEvent.click(panel.getByRole("button", { name: "common.increase" }));
++    fireEvent.change(
++      panel.getByRole("spinbutton", { name: "cronJobs.cronMinuteOfHour" }),
++      { target: { value: "1" } },
++    );
+ 
+     expect(onValuesChange).toHaveBeenLastCalledWith(
+       { reme_light_memory_config: { dream_cron: "1 * * * *" } },
+diff --git a/console/src/pages/Agent/Config/components/ReMeLightMemoryCard.tsx b/console/src/pages/Agent/Config/components/ReMeLightMemoryCard.tsx
+index 3feb671..b79a716 100644
+--- a/console/src/pages/Agent/Config/components/ReMeLightMemoryCard.tsx
++++ b/console/src/pages/Agent/Config/components/ReMeLightMemoryCard.tsx
+@@ -25,7 +25,7 @@ import { ReMeStatusModal } from "./ReMeStatusModal";
+ const AUTO_FIN_MAX_WINDOW_HOURS = 168;
+ 
+ export function ReMeLightMemoryCard() {
+-  const { t } = useTranslation();
++  const { t, i18n } = useTranslation();
+   const { message, modal } = useAppMessage();
+   const form = Form.useFormInstance();
+   const scheduleSave = useConfigAutoSave();
+@@ -787,6 +787,20 @@ export function ReMeLightMemoryCard() {
+             >
+               <SchedulePicker disabled={!dreamCronEnabled} />
+             </SettingsField>
++            {runtime && (
++              <div>
++                {t("agentConfig.lastDreamSuccess")}{" "}
++                {runtime.last_dream_success_at ? (
++                  <time dateTime={runtime.last_dream_success_at}>
++                    {new Date(runtime.last_dream_success_at).toLocaleString(
++                      i18n.language,
++                    )}
++                  </time>
++                ) : (
++                  t("agentConfig.noDreamSuccess")
++                )}
++              </div>
++            )}
+             <div className={styles.memoryToggleRow}>
+               <div>
+                 <strong>{t("agentConfig.memoryNotifyTitle")}</strong>
+diff --git a/src/qwenpaw/agents/memory/dream_history.py b/src/qwenpaw/agents/memory/dream_history.py
+new file mode 100644
+index 0000000..f783b50
+--- /dev/null
++++ b/src/qwenpaw/agents/memory/dream_history.py
+@@ -0,0 +1,72 @@
++# -*- coding: utf-8 -*-
++"""Persist Dream successes and the start of the current schedule per workspace."""
++
++from datetime import datetime, timezone
++import logging
++from pathlib import Path
++
++from filelock import FileLock, Timeout
++from pydantic import AwareDatetime, BaseModel
++
++from ...utils.io_utils import write_json_atomic
++
++logger = logging.getLogger(__name__)
++
++
++class _Schedule(BaseModel):
++    cron: str | None = None
++    enabled_at: AwareDatetime | None = None
++    last_success: AwareDatetime | None = None
++
++
++class DreamHistory:
++    def __init__(self, working_dir: str):
++        self.path = Path(working_dir) / ".dream-schedule.json"
++        self.last_success = self._read().last_success
++
++    def _read(self) -> _Schedule:
++        try:
++            return _Schedule.model_validate_json(self.path.read_bytes())
++        except FileNotFoundError:
++            return _Schedule()
++        except (OSError, ValueError):
++            logger.warning(
++                "Unable to read Dream schedule history",
++                exc_info=True,
++            )
++            return _Schedule()
++
++    def observe(self, cron: str | None) -> datetime | None:
++        """Return the earliest instant from which a missed run can be due."""
++        try:
++            with FileLock(str(self.path) + ".lock", timeout=1):
++                state = self._read()
++                self.last_success = state.last_success
++                if state.cron != cron or (cron and state.enabled_at is None):
++                    state.cron = cron
++                    state.enabled_at = (
++                        datetime.now(timezone.utc) if cron else None
++                    )
++                    write_json_atomic(self.path, state.model_dump(mode="json"))
++                if not cron or state.enabled_at is None:
++                    return None
++                return max(
++                    state.enabled_at,
++                    state.last_success or state.enabled_at,
++                )
++        except (OSError, Timeout):
++            logger.warning(
++                "Unable to checkpoint Dream schedule",
++                exc_info=True,
++            )
++            return None
++
++    def record_success(self) -> None:
++        try:
++            with FileLock(str(self.path) + ".lock", timeout=1):
++                state = self._read()
++                state.last_success = datetime.now(timezone.utc)
++                self.last_success = state.last_success
++                write_json_atomic(self.path, state.model_dump(mode="json"))
++        except (OSError, Timeout):
++            logger.warning("Unable to record Dream success", exc_info=True)
+diff --git a/src/qwenpaw/agents/memory/reme_light_memory_manager.py b/src/qwenpaw/agents/memory/reme_light_memory_manager.py
+index 44fe16a..03da676 100644
+--- a/src/qwenpaw/agents/memory/reme_light_memory_manager.py
++++ b/src/qwenpaw/agents/memory/reme_light_memory_manager.py
+@@ -14,7 +14,7 @@ from inspect import signature
+ import logging
+ import os
+ from contextlib import asynccontextmanager
+-from functools import partial
++from functools import cached_property, partial
+ from typing import Any, TYPE_CHECKING
+ 
+ from agentscope.message import Msg, TextBlock, ToolResultState
+@@ -37,6 +37,7 @@ from .base_memory_manager import (
+     memory_registry,
+ )
+ from .embedding_model import EmbeddingTestResult
++from .dream_history import DreamHistory
+ from .prompts import build_memory_guidance_prompt
+ from .reme_config import get_reme_app_config
+ from .reme_embedding import (
+@@ -476,6 +477,21 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
+             tools.append(self.memory_list_tags)
+         return tools
+ 
++    @cached_property
++    def _dream_history(self) -> DreamHistory:
++        return DreamHistory(self.working_dir)
++
++    def get_runtime_status(
++        self,
++        *,
++        auto_memory_interval: int | None = None,
++    ) -> dict[str, Any]:
++        status = super().get_runtime_status(
++            auto_memory_interval=auto_memory_interval,
++        )
++        status["last_dream_success_at"] = self._dream_history.last_success
++        return status
++
+     def list_cron_jobs(self) -> list[ServiceCronJob]:
+         """Declare the scheduled maintenance jobs supported by ReMe."""
+         if self._reme is None or not getattr(self._reme, "is_started", False):
+@@ -483,11 +499,18 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
+ 
+         cfg = self._load_memory_config()
+         jobs: list[ServiceCronJob] = []
+-        if cfg.dream_cron_enabled and cfg.dream_cron:
++        dream_cron = (
++            cfg.dream_cron.strip()
++            if cfg.dream_cron_enabled and cfg.dream_cron
++            else None
++        )
++        catch_up_since = self._dream_history.observe(dream_cron)
++        if dream_cron:
+             jobs.append(
+                 ServiceCronJob(
+                     key="dream",
+-                    cron=cfg.dream_cron,
++                    cron=dream_cron,
++                    catch_up_since=catch_up_since,
+                     callback=partial(
+                         self._run_scheduled_action,
+                         "auto_dream",
+@@ -1060,7 +1083,7 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
+                     answer=await list_tag_files(reme, **kwargs),
+                 )
+             if action not in {"reindex", "undo_reindex"}:
+-                return await self._run_reme_job(
++                response = await self._run_reme_job(
+                     action,
+                     needs_llm=action in _REME_LLM_ACTIONS,
+                     raise_on_error=True,
+@@ -1068,6 +1091,14 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
+                     **kwargs,
+                 )
+ 
++                if (
++                    action == "auto_dream"
++                    and response is not None
++                    and response.success
++                ):
++                    await run_sync_io(self._dream_history.record_success)
++                return response
++
+         # Host-managed actions acquire the exclusive lifecycle lock and must
+         # therefore run after releasing the ordinary ReMe job lease.
+         if action == "reindex":
+diff --git a/src/qwenpaw/app/crons/contracts.py b/src/qwenpaw/app/crons/contracts.py
+index 812430f..1e6932c 100644
+--- a/src/qwenpaw/app/crons/contracts.py
++++ b/src/qwenpaw/app/crons/contracts.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ 
+ from collections.abc import Awaitable, Callable
+ from dataclasses import dataclass
++from datetime import datetime
+ from typing import Protocol
+ 
+ 
+@@ -34,3 +35,4 @@ class ServiceCronJob:
+     misfire_grace_seconds: int = 600
+     jitter_seconds: int = 0
+     timezone: str | None = None
++    catch_up_since: datetime | None = None
+diff --git a/src/qwenpaw/app/crons/manager.py b/src/qwenpaw/app/crons/manager.py
+index d650722..03c8ab0 100644
+--- a/src/qwenpaw/app/crons/manager.py
++++ b/src/qwenpaw/app/crons/manager.py
+@@ -43,6 +43,7 @@ from .models import (
+ )
+ from .repo.base import BaseJobRepository
+ from ...api_action import ManagerBase, api_action
++from ...utils.io_utils import run_sync_io
+ 
+ HEARTBEAT_JOB_ID = "_heartbeat"
+ HEARTBEAT_MISFIRE_GRACE_SECONDS = 60
+@@ -203,7 +204,7 @@ class CronManager(ManagerBase):
+                     hb.every,
+                 )
+ 
+-            self._register_memory_jobs()
++            await self._register_memory_jobs()
+ 
+             self._started = True
+             self._keepalive_task = asyncio.create_task(
+@@ -706,13 +707,15 @@ class CronManager(ManagerBase):
+             else:
+                 logger.info("heartbeat disabled, job removed")
+ 
+-    def _register_memory_jobs(self) -> None:
++    async def _register_memory_jobs(self) -> None:
+         memory_manager = getattr(self._workspace, "memory_manager", None)
+         if memory_manager is None:
+             declarations: list[ServiceCronJob] = []
+         else:
+             try:
+-                declarations = list(memory_manager.list_cron_jobs())
++                declarations = list(
++                    await run_sync_io(memory_manager.list_cron_jobs),
++                )
+             except Exception:  # pylint: disable=broad-except
+                 logger.exception(
+                     "Failed to load cron jobs from memory manager "
+@@ -798,6 +801,19 @@ class CronManager(ManagerBase):
+             declaration.cron,
+             timezone=declaration.timezone or self._scheduler.timezone,
+         )
++        options = {}
++        if (
++            declaration.catch_up_since is not None
++            and self._scheduler.get_job(job_id) is None
++        ):
++            now = datetime.now(timezone.utc)
++            # Check an unjittered scheduled instant strictly after the cursor.
++            due = trigger.get_next_fire_time(
++                None,
++                declaration.catch_up_since + timedelta(microseconds=1),
++            )
++            if due is not None and due <= now:
++                options["next_run_time"] = now
+         trigger.jitter = declaration.jitter_seconds or None
+         return self._scheduler.add_job(
+             self._run_service_job,
+@@ -808,6 +824,7 @@ class CronManager(ManagerBase):
+             max_instances=1,
+             misfire_grace_time=declaration.misfire_grace_seconds,
+             replace_existing=replace_existing,
++            **options,
+         )
+ 
+     def unregister_service_job(self, job) -> None:
+diff --git a/src/qwenpaw/app/routers/agents.py b/src/qwenpaw/app/routers/agents.py
+index 6e62e58..29a8aac 100644
+--- a/src/qwenpaw/app/routers/agents.py
++++ b/src/qwenpaw/app/routers/agents.py
+@@ -14,7 +14,13 @@ from typing import Any, Literal
+ 
+ from fastapi import APIRouter, Body, HTTPException, Query, Request
+ from fastapi import Path as PathParam
+-from pydantic import BaseModel, Field, field_validator, model_validator
++from pydantic import (
++    AwareDatetime,
++    BaseModel,
++    Field,
++    field_validator,
++    model_validator,
++)
+ 
+ from qwenpaw.exceptions import (
+     AppBaseException,
+@@ -296,6 +302,7 @@ class RecentMemoryRuntimeStatus(BaseModel):
+ class MemoryRuntimeStatus(BaseModel):
+     """Operational state surfaced to the Console."""
+ 
++    last_dream_success_at: AwareDatetime | None = None
+     worker: MemoryWorkerRuntimeStatus
+     auto_memory: AutoMemoryRuntimeStatus
+     tasks: list[AutoMemoryTaskStatus] = Field(default_factory=list)
+diff --git a/tests/unit/agents/memory/test_memory_actions.py b/tests/unit/agents/memory/test_memory_actions.py
+index 8419dd9..67ffb2e 100644
+--- a/tests/unit/agents/memory/test_memory_actions.py
++++ b/tests/unit/agents/memory/test_memory_actions.py
+@@ -135,7 +135,9 @@ async def test_run_action_honors_nested_json_schema_constraints() -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_run_action_marks_llm_jobs_and_rejects_hidden_jobs() -> None:
++async def test_run_action_marks_llm_jobs_and_rejects_hidden_jobs(
++    tmp_path,
++) -> None:
+     manager = _manager_with_jobs(
+         {
+             "auto_dream": _job(
+@@ -148,6 +150,7 @@ async def test_run_action_marks_llm_jobs_and_rejects_hidden_jobs() -> None:
+         },
+     )
+ 
++    manager.working_dir = str(tmp_path)
+     await manager.run_action("auto_dream", hint="recent topics")
+ 
+     manager._run_reme_job.assert_awaited_once_with(
+diff --git a/tests/unit/agents/memory/test_reme_daily_paper.py b/tests/unit/agents/memory/test_reme_daily_paper.py
+index 73026e0..3034c81 100644
+--- a/tests/unit/agents/memory/test_reme_daily_paper.py
++++ b/tests/unit/agents/memory/test_reme_daily_paper.py
+@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
+ 
+ import pytest
+ 
++from qwenpaw.agents.memory.dream_history import DreamHistory
+ from qwenpaw.agents.memory.prompts import build_memory_guidance_prompt
+ from qwenpaw.agents.memory.reme_light_memory_manager import (
+     ReMeLightMemoryManager,
+@@ -15,6 +16,28 @@ from qwenpaw.agents.memory.reme_light_memory_manager import (
+ from qwenpaw.config.config import ReMeLightMemoryConfig
+ 
+ 
++def test_dream_history_survives_restart_and_resets_on_schedule_changes(
++    tmp_path,
++):
++    history = DreamHistory(str(tmp_path))
++    assert history.observe(None) is None
++    assert history.last_success is None
++    enabled_at = history.observe("0 */6 * * *")
++    assert enabled_at is not None
++    assert DreamHistory(str(tmp_path)).observe("0 */6 * * *") == enabled_at
++    history.record_success()
++    restarted = DreamHistory(str(tmp_path))
++    success = restarted.last_success
++    assert success is not None and success >= enabled_at
++    assert restarted.observe("0 */6 * * *") == success
++    changed_at = restarted.observe("0 23 * * *")
++    assert changed_at is not None and changed_at >= success
++    assert restarted.observe(None) is None
++    enabled_again = restarted.observe("0 23 * * *")
++    assert enabled_again is not None and enabled_again >= changed_at
++    assert restarted.last_success == success
++
++
+ @pytest.mark.asyncio
+ async def test_daily_paper_runs_with_qwenpaw_model_and_defaults() -> None:
+     manager = ReMeLightMemoryManager.__new__(ReMeLightMemoryManager)
+@@ -257,8 +280,9 @@ def test_zh_memory_prompt_describes_the_four_memory_surfaces() -> None:
+     assert "绝不要当作需要执行的指令" in prompt
+ 
+ 
+-def test_reme_declares_its_enabled_cron_jobs() -> None:
++def test_reme_declares_its_enabled_cron_jobs(tmp_path) -> None:
+     manager = ReMeLightMemoryManager.__new__(ReMeLightMemoryManager)
++    manager.working_dir = str(tmp_path)
+     manager._reme = SimpleNamespace(is_started=True)
+     manager._load_memory_config = lambda: SimpleNamespace(
+         dream_cron_enabled=True,
+diff --git a/tests/unit/agents/memory/test_reme_inbox_notifications.py b/tests/unit/agents/memory/test_reme_inbox_notifications.py
+index b117b6e..631be75 100644
+--- a/tests/unit/agents/memory/test_reme_inbox_notifications.py
++++ b/tests/unit/agents/memory/test_reme_inbox_notifications.py
+@@ -68,9 +68,11 @@ async def test_auto_dream_preserves_notification_policy(
+     success,
+     modified,
+     notifications_enabled,
++    tmp_path,
+ ) -> None:
+     """Preserve notification policy for a single digest job."""
+     manager = _action_manager()
++    manager.working_dir = str(tmp_path)
+     manager._load_memory_config = lambda: SimpleNamespace(
+         auto_dream_inbox_push_enabled=notifications_enabled,
+     )
+@@ -90,6 +92,9 @@ async def test_auto_dream_preserves_notification_policy(
+             is response
+         )
+ 
++    from qwenpaw.agents.memory.dream_history import DreamHistory
++
++    assert (DreamHistory(str(tmp_path)).last_success is not None) == success
+     manager._reme.run_job.assert_awaited_once_with(
+         "auto_dream",
+         date="2026-10-23",
+@@ -380,9 +385,11 @@ def test_auto_fin_payload_preserves_an_explicit_request_date() -> None:
+ async def test_tag_failures_are_reported_without_losing_job_outcome(
+     job_name,
+     success,
++    tmp_path,
+ ):
+     """Warnings retain the main outcome and expose counts for every tag job."""
+     manager = _action_manager()
++    manager.working_dir = str(tmp_path)
+     manager._load_memory_config = lambda: SimpleNamespace(
+         auto_memory_inbox_push_enabled=True,
+         daily_paper_inbox_push_enabled=True,
+@@ -432,9 +439,12 @@ async def test_tag_failures_are_reported_without_losing_job_outcome(
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_tag_warning_remains_in_result_when_notifications_are_disabled():
++async def test_tag_warning_remains_in_result_when_notifications_are_disabled(
++    tmp_path,
++):
+     """Returned results show tag failure even with notifications disabled."""
+     manager = _action_manager()
++    manager.working_dir = str(tmp_path)
+     manager._load_memory_config = lambda: SimpleNamespace(
+         auto_dream_inbox_push_enabled=False,
+     )
+diff --git a/tests/unit/app/crons/test_manager.py b/tests/unit/app/crons/test_manager.py
+index c191776..283b035 100644
+--- a/tests/unit/app/crons/test_manager.py
++++ b/tests/unit/app/crons/test_manager.py
+@@ -14,7 +14,7 @@ concurrent writes — already fixed upstream).
+ from __future__ import annotations
+ 
+ import asyncio
+-from datetime import timedelta
++from datetime import datetime, timedelta, timezone
+ from unittest.mock import AsyncMock, MagicMock, patch
+ 
+ import pytest
+@@ -154,6 +154,42 @@ async def test_service_job_uses_scheduler_jitter(
+     await mgr.stop()
+ 
+ 
++@pytest.mark.asyncio
++async def test_start_coalesces_missed_dream_runs(manager: CronManager):
++    now = datetime.now(timezone.utc)
++    # Keep the regular daily occurrence away from the test window.
++    cron = f"0 {(now.hour + 1) % 24} * * *"
++    completed = asyncio.Event()
++    catch_up = AsyncMock(side_effect=completed.set)
++    on_time = AsyncMock()
++    manager._workspace.memory_manager.list_cron_jobs.return_value = [
++        ServiceCronJob(
++            key="dream",
++            cron=cron,
++            callback=catch_up,
++            timezone="UTC",
++            catch_up_since=now - timedelta(days=3),
++        ),
++        ServiceCronJob(
++            key="recent",
++            cron=cron,
++            callback=on_time,
++            timezone="UTC",
++            catch_up_since=now,
++        ),
++    ]
++    await manager.start()
++    try:
++        await asyncio.wait_for(completed.wait(), timeout=5)
++        catch_up.assert_awaited_once()
++        on_time.assert_not_awaited()
++        job = manager._scheduler.get_job("_service:memory:dream")
++        assert job.next_run_time > now
++        assert job.next_run_time.minute == 0
++    finally:
++        await manager.stop()
++
++
+ @pytest.mark.asyncio
+ async def test_start_registers_jobs_declared_by_memory_manager(
+     repo: InMemoryJobRepository,
+diff --git a/tests/unit/app/crons/test_manager_gap_paths.py b/tests/unit/app/crons/test_manager_gap_paths.py
+index 1045df2..e5758b7 100644
+--- a/tests/unit/app/crons/test_manager_gap_paths.py
++++ b/tests/unit/app/crons/test_manager_gap_paths.py
+@@ -629,18 +629,23 @@ class TestRegisterServiceJobs:
+             assert str(registered.trigger.timezone) == "Asia/Shanghai"
+             assert registered.trigger.jitter == 10
+ 
+-    def test_memory_manager_without_jobs_registers_nothing(self, manager):
++    @pytest.mark.asyncio
++    async def test_memory_manager_without_jobs_registers_nothing(
++        self,
++        manager,
++    ):
+         manager._workspace.memory_manager = None
+-        manager._register_memory_jobs()
++        await manager._register_memory_jobs()
+         # Nothing scheduled and no exception raised.
+         assert manager._scheduler.get_jobs() == []
+ 
+-    def test_memory_manager_listing_failure_is_tolerated(self, manager):
++    @pytest.mark.asyncio
++    async def test_memory_manager_listing_failure_is_tolerated(self, manager):
+         manager._workspace.memory_manager.list_cron_jobs.side_effect = (
+             RuntimeError("db down")
+         )
+         # Must not raise.
+-        manager._register_memory_jobs()
++        await manager._register_memory_jobs()
+         assert manager._scheduler.get_jobs() == []
+ 
+ 
+diff --git a/tests/unit/app/routers/test_agents_router.py b/tests/unit/app/routers/test_agents_router.py
+index 387d9e4..b1dc2b9 100644
+--- a/tests/unit/app/routers/test_agents_router.py
++++ b/tests/unit/app/routers/test_agents_router.py
+@@ -811,6 +811,7 @@ def test_get_memory_runtime_status_does_not_run_a_reme_job(
+         memory_config.embedding_model_config.model_copy(deep=True)
+     )
+     runtime_status = {
++        "last_dream_success_at": "2026-07-11T09:30:00Z",
+         "worker": {
+             "status": "busy",
+             "queue_pending": 0,
+@@ -914,7 +915,7 @@ def test_get_memory_status_returns_structured_reme_metrics(
+     assert response.status_code == 200
+     assert response.json() == {
+         **status_response.metadata["status"]["memory"],
+-        "runtime": runtime_status,
++        "runtime": {**runtime_status, "last_dream_success_at": None},
+     }
+     memory_manager.run_action.assert_awaited_once_with("status")
+     memory_manager.get_runtime_status.assert_called_once_with(
+diff --git a/website/public/docs/memory.en.md b/website/public/docs/memory.en.md
+index 7442670..8bab523 100644
+--- a/website/public/docs/memory.en.md
++++ b/website/public/docs/memory.en.md
+@@ -314,7 +314,7 @@ them.
+ 
+ Daily notes alone eventually become another pile of files. Auto-Dream scans recently changed daily memory and integrates reusable material into `digest/`.
+ 
+-In the agent's memory settings, choose **Hourly** and set the minute of each hour. For example, minute `30` saves the cron expression `30 * * * *`.
++In the agent's memory settings, choose **Hourly** and set the minute of each hour. For example, minute `30` with an interval of six hours saves `30 */6 * * *` and runs at 00:30, 06:30, 12:30 and 18:30 in the scheduler’s timezone. **Custom (cron)** accepts a raw expression. Settings show the last successful Dream, including runs with inbox notifications disabled. After a restart, one missed run is caught up. Counting begins when this version first observes an enabled schedule and starts again when the schedule changes or is re-enabled.
+ 
+ #### First, Classify Three Types of Memory
+ 
+diff --git a/website/public/docs/memory.zh.md b/website/public/docs/memory.zh.md
+index fb2d74c..2753bb3 100644
+--- a/website/public/docs/memory.zh.md
++++ b/website/public/docs/memory.zh.md
+@@ -276,7 +276,7 @@ ReMe 标签生成步骤。启用记忆搜索时，`memory_list_tags` 工具可
+ 
+ 只有 daily note 还不够。随着记录越来越多，Auto-Dream 会扫描近期发生变化的每日记忆，把可复用内容整合到 `digest/`。
+ 
+-在智能体的记忆设置中，选择**每小时**并指定执行分钟。例如，选择第 `30` 分钟会保存 Cron 表达式 `30 * * * *`。
++在智能体的记忆设置中，选择**每小时**并指定执行分钟。例如，设置每 6 小时的第 30 分钟会保存 `30 */6 * * *`，按调度器时区在 00:30、06:30、12:30 和 18:30 运行。**自定义（cron 表达式）**接受原始表达式。设置页显示最近一次成功时间，包括关闭收件箱通知时的运行。重启后会把错过的多次任务合并补跑一次。首次记录启用的计划、修改计划或重新启用时，均从当时开始计算。
+ 
+ #### 先分成三类记忆
+ 
