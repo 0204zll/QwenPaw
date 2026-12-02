@@ -1,0 +1,60 @@
+name: Feishu channel contribution comparison
+on:
+  push:
+    branches: [ci/final-review-20261202]
+    paths: ['.github/workflows/channel-contribution.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  channels:
+    name: Channels ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: upstream-base, sha: 'c70d81770db447efb45c410315fdca585534a559', tree: '7513b28c4ca7e4a8ef21f47fdc5251b878e82902'}
+          - {name: PR-9007, sha: '5329baa7cada75dc1a92e6cf7dcbf184a81f3d88', tree: '71dc7c07e2ee56bfdadfb0cb1b882e27474de791'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: validation, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12.16'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dependency-versions
+          path: constraints
+          run-id: 46837619010
+          github-token: ${{ github.token }}
+      - name: Install the same pinned environment as the full suite
+        run: bash validation/install.sh "$GITHUB_WORKSPACE/constraints/constraints.txt"
+      - name: Run the full upstream channel contribution check
+        working-directory: source
+        env:
+          SOURCE_COMMIT: ${{ matrix.sha }}
+          SOURCE_TREE: ${{ matrix.tree }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -s src/qwenpaw/official_channels/index.json
+          set -o pipefail
+          bash scripts/check-channels.sh |& tee "$RUNNER_TEMP/channels.log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: channels-${{ matrix.name }}
+          path: ${{ runner.temp }}/channels.log
+          if-no-files-found: ignore
+          retention-days: 7
