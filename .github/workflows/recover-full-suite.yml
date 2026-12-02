@@ -22,7 +22,7 @@ jobs:
       max-parallel: 8
       matrix:
         include:
-          - {name: PR-9007, repo: 0204zll/QwenPaw, ref: '5329baa7cada75dc1a92e6cf7dcbf184a81f3d88', tree: '71dc7c07e2ee56bfdadfb0cb1b882e27474de791'}
+          - {name: PR-9012, repo: 0204zll/QwenPaw, ref: 'fbbb3feec3feb8ad337ad9d46c35cd5d54e2946f', tree: '4c455a9c1e97a15d5a938c9cc84aa0f3ae47630c'}
     steps:
       - uses: actions/checkout@v4
         with: {path: validation, persist-credentials: false}
