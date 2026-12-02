@@ -29,10 +29,11 @@ jobs:
         uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - run: bash validation/install.sh
-      - name: Verify actual namespace and startup regressions on the upstream base
+      - name: Verify namespace, subprocess startup, and plugin installation on the upstream base
         working-directory: source
         run: |
           python -m pytest -q --tb=short \
+            tests/plugins/local_model/integration/test_contracts.py::test_get_api_local_models_server_18 \
             tests/unit/hub/test_process_isolation.py::test_linux_runtime_filesystem_is_shared_and_persistent \
             tests/unit/app/test_multi_agent_manager_startup.py::test_custom_startup_concurrency_parsing \
             tests/unit/app/test_shutdown_lifecycle.py::test_shutdown_deadline_tracks_completion
@@ -46,7 +47,7 @@ jobs:
     name: Validate ${{ matrix.name }}
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 8
       matrix:
         include:
           - {name: upstream-base, repo: 0204zll/QwenPaw, ref: 'c70d81770db447efb45c410315fdca585534a559', tree: '7513b28c4ca7e4a8ef21f47fdc5251b878e82902'}
@@ -105,7 +106,7 @@ jobs:
         working-directory: source
         run: |
           set -o pipefail
-          python -m pytest -q --tb=short -x |& tee "$RUNNER_TEMP/pytest.log"
+          python -m pytest -q --tb=short |& tee "$RUNNER_TEMP/pytest.log"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
