@@ -2,6 +2,7 @@ name: Final draft validation
 on:
   push:
     branches: [ci/final-review-20261202]
+    paths: ['install.sh', 'patches/**', 'backend-validation.run']
 permissions:
   contents: read
 env:

@@ -1,0 +1,62 @@
+name: Final Console comparison
+on:
+  push:
+    branches: [ci/final-review-20261202]
+    paths: ['.github/workflows/final-console.yml', 'console-validation.run']
+permissions:
+  contents: read
+jobs:
+  console:
+    name: ${{ matrix.name }} / ${{ matrix.suite }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      max-parallel: 4
+      fail-fast: false
+      matrix:
+        include:
+          - {name: upstream-base, suite: dream, rev: 'c70d81770db447efb45c410315fdca585534a559', tree: '7513b28c4ca7e4a8ef21f47fdc5251b878e82902'}
+          - {name: PR-9008, suite: dream, rev: '69e09df7f5556d177185368c91111a7c3f1010e7', tree: 'a26cc07c4d472a647fbee47c53f1fe576b3e0aaa'}
+          - {name: upstream-base, suite: preview, rev: 'c70d81770db447efb45c410315fdca585534a559', tree: '7513b28c4ca7e4a8ef21f47fdc5251b878e82902'}
+          - {name: PR-9010, suite: preview, rev: 'd378a168c4db32c030e16d3db304bd25003960d8', tree: '21fd2a61befe81d9f34be258b2cf3adde0691f63'}
+          - {name: upstream-base, suite: chat, rev: 'c70d81770db447efb45c410315fdca585534a559', tree: '7513b28c4ca7e4a8ef21f47fdc5251b878e82902'}
+          - {name: PR-9011, suite: chat, rev: '175eeed302dc55ec8504f7592cd0a456e6fa20d6', tree: '6759cfca99ea11ed6c9134e2437dab2555cb8e38'}
+          - {name: upstream-base, suite: hub, rev: 'c70d81770db447efb45c410315fdca585534a559', tree: '7513b28c4ca7e4a8ef21f47fdc5251b878e82902'}
+          - {name: PR-9012, suite: hub, rev: 'fbbb3feec3feb8ad337ad9d46c35cd5d54e2946f', tree: '4c455a9c1e97a15d5a938c9cc84aa0f3ae47630c'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.rev }}
+          persist-credentials: false
+      - name: Verify source revision
+        env:
+          TREE: ${{ matrix.tree }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Verify Console types and behavior
+        working-directory: console
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          npm ci --no-fund --no-audit
+          node node_modules/typescript/bin/tsc -b --noEmit --force
+          case "$SUITE" in
+            dream) files=(src/components/interaction/SchedulePicker.test.tsx src/components/interaction/scheduleValue.test.ts src/pages/Agent/Config/components/ReMeLightMemoryCard.test.tsx);;
+            preview) files=(src/pages/Coding/TabbedEditor.test.tsx src/features/files-workspace/FilesDrawer.test.tsx src/features/files-workspace/FilesDrawer.popups.test.tsx);;
+            chat) files=(src/pages/Chat/ChatPage.coverage.test.tsx src/pages/Chat/longTextPaste.integration.test.tsx);;
+            hub) files=(src/pages/Hub/index.test.tsx src/api/modules/hub.test.ts src/locales/hubLocales.test.ts);;
+          esac
+          node node_modules/vitest/vitest.mjs run --maxWorkers=1 "${files[@]}" |& tee "$RUNNER_TEMP/vitest.log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: vitest-${{ matrix.name }}-${{ matrix.suite }}
+          path: ${{ runner.temp }}/vitest.log
+          retention-days: 7
+          if-no-files-found: ignore
