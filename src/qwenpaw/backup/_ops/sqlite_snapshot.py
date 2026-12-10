@@ -17,7 +17,9 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack
 from threading import Event
+from typing import BinaryIO
 
 if __package__:
     from ...utils.sqlite_uri import sqlite_uri
@@ -108,6 +110,27 @@ def _snapshot(source: Path, destination: Path) -> None:
         src.close()
 
 
+def _copy_regular_file(
+    source: BinaryIO,
+    destination: Path,
+    header: bytes,
+    *,
+    require_readable: bool,
+) -> bool:
+    """Skip optional source read failures, but propagate staging failures."""
+    with destination.open("wb") as output:
+        chunk = header
+        while chunk:
+            output.write(chunk)
+            try:
+                chunk = source.read(shutil.COPY_BUFSIZE)
+            except OSError:
+                if require_readable:
+                    raise
+                return False
+    return True
+
+
 def _stage(manifest: Path) -> None:
     entries = [
         Path(p) for p in json.loads(manifest.read_text(encoding="utf-8"))
@@ -127,23 +150,26 @@ def _stage(manifest: Path) -> None:
         candidate = any(
             Path(str(entry) + suffix).exists() for suffix in _SIDECARS
         )
-        try:
-            with entry.open("rb") as handle:
+        with ExitStack() as files:
+            try:
+                handle = files.enter_context(entry.open("rb"))
                 header = handle.read(16)
-                candidate = (
-                    candidate
-                    or header == b"SQLite format 3\0"
-                    or (not header and database_suffix)
-                )
-                if not candidate:
-                    with destination.open("wb") as copy:
-                        copy.write(header)
-                        shutil.copyfileobj(handle, copy)
-        except OSError:
-            if candidate or database_suffix:
-                raise
-            # Unrelated inaccessible files remain best-effort.
-            continue
+            except OSError:
+                if candidate or database_suffix:
+                    raise
+                continue
+            candidate = (
+                candidate
+                or header == b"SQLite format 3\0"
+                or (not header and database_suffix)
+            )
+            if not candidate and not _copy_regular_file(
+                handle,
+                destination,
+                header,
+                require_readable=database_suffix,
+            ):
+                continue
         if candidate:
             databases.append((entry, destination))
             sidecars.extend(str(entry) + suffix for suffix in _SIDECARS)
